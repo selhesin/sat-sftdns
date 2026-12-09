@@ -27,6 +27,9 @@ UNIT_LABELS = {
     "HUR": "Saat (HUR)",
     "DAY": "Gün (DAY)",
     "MON": "Ay (MON)",
+    "BX": "Kutu (BX)",
+    "PK": "Paket (PK)",
+    "CT": "Karton (CT)",
 }
 
 
@@ -118,7 +121,6 @@ def parse_invoice_xml(xml_bytes: bytes, source_name: str) -> Tuple[List[Dict], D
     fatura_no = find_first_text(root, ["ID"])
     uuid = find_first_text(root, ["UUID"])
     fatura_tarihi = find_first_text(root, ["IssueDate"])
-    fatura_saati = find_first_text(root, ["IssueTime"])
     profile_id = find_first_text(root, ["ProfileID"])
     invoice_type = find_first_text(root, ["InvoiceTypeCode"])
     para_birimi = find_first_text(root, ["DocumentCurrencyCode"]) or "TRY"
@@ -278,11 +280,17 @@ def collect_xml_sources(uploaded_files) -> List[Tuple[str, bytes]]:
     return items
 
 
-def build_excel_bytes(df_kalem: pd.DataFrame, df_stok: pd.DataFrame, df_fatura: pd.DataFrame) -> bytes:
+def build_excel_bytes(
+    df_kalem: pd.DataFrame,
+    df_stok: pd.DataFrame,
+    df_firma: pd.DataFrame,
+    df_fatura: pd.DataFrame,
+) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         df_kalem.to_excel(writer, sheet_name="Satis_Kalemleri", index=False)
         df_stok.to_excel(writer, sheet_name="Stok_Kalem_Ozeti", index=False)
+        df_firma.to_excel(writer, sheet_name="Firma_Kalem_Ozeti", index=False)
         df_fatura.to_excel(writer, sheet_name="Fatura_Ozeti", index=False)
     buf.seek(0)
     return buf.getvalue()
@@ -358,14 +366,31 @@ if uploaded_files:
             .sort_values(by=["Toplam_Matrah", "Toplam_Adet_Miktar"], ascending=[False, False])
         )
 
-        # Üst metrikler
+        # Gönderilen firmaların toplam kaç kalem ürün aldığı özeti
+        firma_group_cols = ["Alici_VKN_TCKN", "Alici_Unvani"]
+        if group_by_currency:
+            firma_group_cols.append("Para_Birimi")
+
+        df_firma = (
+            df_kalem.groupby(firma_group_cols, dropna=False, as_index=False)
+            .agg(
+                Fatura_Sayisi=("Fatura_No", "nunique"),
+                Toplam_Kalem_Satiri=("Kalem_Sira", "count"),
+                Farkli_Urun_Cesidi=("Mal_Hizmet_Grup", "nunique"),
+                Toplam_Urun_Adedi_Miktari=("Miktar", "sum"),
+                Toplam_Matrah=("Matrah", "sum"),
+                Toplam_KDV=("KDV_Tutari", "sum"),
+                Toplam_Tutar=("Kalem_Toplam", "sum"),
+            )
+            .sort_values(by=["Toplam_Tutar", "Toplam_Kalem_Satiri"], ascending=[False, False])
+        )
+
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Toplam Fatura", f"{len(df_fatura):,}")
         c2.metric("Toplam Kalem Satırı", f"{len(df_kalem):,}")
         c3.metric("Farklı Mal/Kalem", f"{df_stok['Mal_Hizmet_Grup'].nunique():,}")
         c4.metric("Farklı Alıcı", f"{df_fatura['Alici_Unvani'].nunique():,}")
 
-        # Filtreler
         f1, f2 = st.columns(2)
         alici_secim = f1.multiselect(
             "Alıcı Filtrele",
@@ -385,21 +410,30 @@ if uploaded_files:
             )
             filtered_kalem = filtered_kalem[mask]
 
-        tab1, tab2, tab3 = st.tabs(["📦 Stok / Kalem Özeti", "📋 Satış Kalemleri (Detay)", "🧾 Fatura Özeti"])
+        tab1, tab2, tab3, tab4 = st.tabs([
+            "📦 Stok / Kalem Özeti",
+            "🏢 Firma / Alıcı Kalem Özeti",
+            "📋 Satış Kalemleri (Detay)",
+            "🧾 Fatura Özeti",
+        ])
 
         with tab1:
             st.dataframe(df_stok, use_container_width=True, hide_index=True)
 
         with tab2:
+            st.dataframe(df_firma, use_container_width=True, hide_index=True)
+
+        with tab3:
             display_cols = [c for c in filtered_kalem.columns if c not in {"Mal_Hizmet_Grup", "UUID"}]
             st.dataframe(filtered_kalem[display_cols], use_container_width=True, hide_index=True)
 
-        with tab3:
+        with tab4:
             st.dataframe(df_fatura, use_container_width=True, hide_index=True)
 
         excel_bytes = build_excel_bytes(
             df_kalem.drop(columns=["Mal_Hizmet_Grup"], errors="ignore"),
             df_stok,
+            df_firma,
             df_fatura,
         )
         st.download_button(
