@@ -5,10 +5,12 @@ from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 
 st.set_page_config(
-    page_title="Satış e-Fatura Kalem & Stok Analizörü",
-    page_icon="📄",
+    page_title="Satış e-Fatura Kalem & Firma Dashboard",
+    page_icon="📊",
     layout="wide",
 )
 
@@ -130,7 +132,6 @@ def parse_invoice_xml(xml_bytes: bytes, source_name: str) -> Tuple[List[Dict], D
     if kur_degeri <= 0:
         kur_degeri = 1.0 if para_birimi in {"TRY", "TRL"} else 0.0
 
-    # Alıcı bilgisi: öncelik BuyerCustomerParty (ihracat/istisna), yoksa AccountingCustomerParty
     alici_vkn, alici_unvan = "", ""
     for child in root:
         if local_name(child.tag) == "BuyerCustomerParty":
@@ -142,7 +143,6 @@ def parse_invoice_xml(xml_bytes: bytes, source_name: str) -> Tuple[List[Dict], D
                 alici_vkn, alici_unvan = extract_party_info(child)
                 break
 
-    # Fatura başlık toplamları
     matrah_toplam = 0.0
     kdv_haric_toplam = 0.0
     kdv_dahil_toplam = 0.0
@@ -280,6 +280,293 @@ def collect_xml_sources(uploaded_files) -> List[Tuple[str, bytes]]:
     return items
 
 
+def style_data_sheet(ws, money_cols=None, qty_cols=None, int_cols=None):
+    money_cols = set(money_cols or [])
+    qty_cols = set(qty_cols or [])
+    int_cols = set(int_cols or [])
+
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    data_font = Font(name="Calibri", size=10, color="1E293B")
+    thin_side = Side(style="thin", color="CBD5E1")
+    border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    ws.freeze_panes = "A2"
+    ws.row_dimensions[1].height = 26
+
+    for col_idx in range(1, ws.max_column + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border
+
+    for row_idx in range(2, ws.max_row + 1):
+        ws.row_dimensions[row_idx].height = 20
+        for col_idx in range(1, ws.max_column + 1):
+            cell = ws.cell(row=row_idx, column=col_idx)
+            cell.font = data_font
+            cell.border = border
+            if row_idx % 2 == 1:
+                cell.fill = zebra_fill
+
+            header_name = ws.cell(row=1, column=col_idx).value
+            if header_name in money_cols:
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif header_name in qty_cols:
+                cell.number_format = "#,##0.##"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif header_name in int_cols:
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    for col_idx in range(1, ws.max_column + 1):
+        col_letter = get_column_letter(col_idx)
+        max_len = len(str(ws.cell(row=1, column=col_idx).value or ""))
+        for row_idx in range(2, min(ws.max_row + 1, 500)):
+            val_str = str(ws.cell(row=row_idx, column=col_idx).value or "")
+            if len(val_str) > max_len:
+                max_len = len(val_str)
+        ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 45)
+
+
+def build_dashboard_sheet(wb, df_fatura: pd.DataFrame, df_firma: pd.DataFrame, df_firma_urun: pd.DataFrame):
+    ws = wb.create_sheet(title="Firma_Urun_Dashboard", index=0)
+    ws.views.sheetView[0].showGridLines = True
+
+    title_fill = PatternFill(start_color="060B19", end_color="060B19", fill_type="solid")
+    sub_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    kpi_bg = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    firma_hdr_fill = PatternFill(start_color="065F46", end_color="065F46", fill_type="solid")
+    tbl_hdr_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    subtotal_fill = PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid")
+
+    thin = Side(style="thin", color="CBD5E1")
+    med_emerald = Side(style="medium", color="065F46")
+    grid_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    kpi_border = Border(left=med_emerald, right=thin, top=thin, bottom=thin)
+
+    # Üst Başlık Bandı
+    ws.merge_cells("A1:I1")
+    ws["A1"] = "SATIŞ E-FATURA — FİRMA & ÜRÜN ADET ANALİZ DASHBOARDI"
+    ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    ws["A1"].fill = title_fill
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 30
+
+    ws.merge_cells("A2:I2")
+    ws["A2"] = "Alıcı firmalara göre toplam satış tutarları, kalem kırılımları ve ürün bazlı satılan net adetler"
+    ws["A2"].font = Font(name="Calibri", size=10, italic=True, color="CBD5E1")
+    ws["A2"].fill = sub_fill
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[2].height = 20
+
+    # Üst KPI Kart Satırları (Satır 4-5)
+    total_invoices = len(df_fatura)
+    total_firms = df_firma["Alici_Unvani"].nunique() if not df_firma.empty else 0
+    total_qty = df_firma_urun["Toplam_Urun_Adedi"].sum() if not df_firma_urun.empty else 0.0
+    total_amount = df_firma_urun["Toplam_Tutar"].sum() if not df_firma_urun.empty else 0.0
+
+    kpis = [
+        ("A4:B4", "A5:B5", "TOPLAM FATURA", total_invoices, "#,##0"),
+        ("C4:D4", "C5:D5", "ALICI FİRMA SAYISI", total_firms, "#,##0"),
+        ("E4:F4", "E5:F5", "TOPLAM SATILAN ADET/MİKTAR", total_qty, "#,##0.##"),
+        ("G4:I4", "G5:I5", "TOPLAM SATIŞ TUTARI (KDV DAHİL)", total_amount, "#,##0.00"),
+    ]
+    ws.row_dimensions[4].height = 18
+    ws.row_dimensions[5].height = 26
+
+    for lbl_rng, val_rng, lbl_text, val_num, num_fmt in kpis:
+        start_lbl = lbl_rng.split(":")[0]
+        start_val = val_rng.split(":")[0]
+        ws.merge_cells(lbl_rng)
+        ws.merge_cells(val_rng)
+        ws[start_lbl] = lbl_text
+        ws[start_lbl].font = Font(name="Calibri", size=9, bold=True, color="475569")
+        ws[start_lbl].alignment = Alignment(horizontal="center", vertical="center")
+        ws[val_val_cell := start_val] = val_num
+        ws[val_val_cell].font = Font(name="Calibri", size=13, bold=True, color="0F172A")
+        ws[val_val_cell].number_format = num_fmt
+        ws[val_val_cell].alignment = Alignment(horizontal="center", vertical="center")
+
+        # Tüm birleşik hücrelere dolgu/kenarlık uygula
+        for rng in (lbl_rng, val_rng):
+            s_coord, e_coord = rng.split(":")
+            s_col = openpyxl.utils.column_index_from_string("".join(filter(str.isalpha, s_coord)))
+            s_row = int("".join(filter(str.isdigit, s_coord)))
+            e_col = openpyxl.utils.column_index_from_string("".join(filter(str.isalpha, e_coord)))
+            e_row = int("".join(filter(str.isdigit, e_coord)))
+            for r in range(s_row, e_row + 1):
+                for c in range(s_col, e_col + 1):
+                    cell = ws.cell(row=r, column=c)
+                    cell.fill = kpi_bg
+                    cell.border = kpi_border
+
+    # Firma Bazlı Genel Özet Tablosu (Satır 7'den itibaren)
+    ws.merge_cells("A7:I7")
+    ws["A7"] = "1. FİRMA BAZLI TOPLAM SATIŞ & KALEM ÖZETİ"
+    ws["A7"].font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    ws["A7"].fill = firma_hdr_fill
+    ws["A7"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[7].height = 24
+
+    firma_headers = [
+        "Alıcı VKN/TCKN",
+        "Alıcı Firma Unvanı",
+        "Para Birimi",
+        "Fatura Sayısı",
+        "Toplam Kalem Satırı",
+        "Farklı Ürün Çeşidi",
+        "Toplam Ürün Adedi",
+        "Toplam Matrah",
+        "Toplam Tutar",
+    ]
+    ws.row_dimensions[8].height = 22
+    for c_idx, h_text in enumerate(firma_headers, start=1):
+        cell = ws.cell(row=8, column=c_idx, value=h_text)
+        cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        cell.fill = tbl_hdr_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = grid_border
+
+    curr_row = 9
+    for _, f_row in df_firma.iterrows():
+        ws.row_dimensions[curr_row].height = 19
+        vals = [
+            f_row.get("Alici_VKN_TCKN", ""),
+            f_row.get("Alici_Unvani", ""),
+            f_row.get("Para_Birimi", ""),
+            f_row.get("Fatura_Sayisi", 0),
+            f_row.get("Toplam_Kalem_Satiri", 0),
+            f_row.get("Farkli_Urun_Cesidi", 0),
+            f_row.get("Toplam_Urun_Adedi", 0.0),
+            f_row.get("Toplam_Matrah", 0.0),
+            f_row.get("Toplam_Tutar", 0.0),
+        ]
+        for c_idx, v in enumerate(vals, start=1):
+            cell = ws.cell(row=curr_row, column=c_idx, value=v)
+            cell.font = Font(name="Calibri", size=10, color="1E293B")
+            cell.border = grid_border
+            if c_idx in {4, 5, 6}:
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif c_idx == 7:
+                cell.number_format = "#,##0.##"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif c_idx in {8, 9}:
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+        curr_row += 1
+
+    # Firma + Ürün Ayrıntılı Kırılım Tablosu (Hangi firmaya hangi üründen kaç adet gitmiş)
+    curr_row += 1
+    ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=9)
+    sec2_cell = ws.cell(row=curr_row, column=1, value="2. FİRMA BAZINDA SATILAN ÜRÜNLER VE AYRI AYRI ADETLERİ")
+    sec2_cell.font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    sec2_cell.fill = firma_hdr_fill
+    sec2_cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[curr_row].height = 24
+    curr_row += 1
+
+    detail_headers = [
+        "Alıcı Firma Unvanı",
+        "VKN/TCKN",
+        "Ürün / Mal Adı",
+        "Stok Kodu",
+        "GTİP Kodu",
+        "Birim",
+        "Fatura Adedi",
+        "Satılan Ürün Adedi",
+        "Ürün Toplam Tutar",
+    ]
+    ws.row_dimensions[curr_row].height = 22
+    for c_idx, h_text in enumerate(detail_headers, start=1):
+        cell = ws.cell(row=curr_row, column=c_idx, value=h_text)
+        cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        cell.fill = tbl_hdr_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = grid_border
+    curr_row += 1
+
+    for (firm_name, vkn_val), grp in df_firma_urun.groupby(["Alici_Unvani", "Alici_VKN_TCKN"], dropna=False, sort=False):
+        for _, u_row in grp.iterrows():
+            ws.row_dimensions[curr_row].height = 19
+            row_vals = [
+                firm_name,
+                vkn_val,
+                u_row.get("Mal_Hizmet_Grup", ""),
+                u_row.get("Stok_Kodu", ""),
+                u_row.get("GTIP_Kodu", ""),
+                u_row.get("Birim", ""),
+                u_row.get("Fatura_Adedi", 0),
+                u_row.get("Toplam_Urun_Adedi", 0.0),
+                u_row.get("Toplam_Tutar", 0.0),
+            ]
+            for c_idx, v in enumerate(row_vals, start=1):
+                cell = ws.cell(row=curr_row, column=c_idx, value=v)
+                cell.font = Font(name="Calibri", size=10, color="1E293B")
+                cell.border = grid_border
+                if c_idx == 7:
+                    cell.number_format = "#,##0"
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                elif c_idx == 8:
+                    cell.number_format = "#,##0.##"
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                elif c_idx == 9:
+                    cell.number_format = "#,##0.00"
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                else:
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+            curr_row += 1
+
+        # Firma ara toplam satırı
+        ws.row_dimensions[curr_row].height = 20
+        firm_qty_sum = grp["Toplam_Urun_Adedi"].sum()
+        firm_amt_sum = grp["Toplam_Tutar"].sum()
+        firm_inv_sum = grp["Fatura_Adedi"].sum()
+        sub_vals = [
+            f"{firm_name} — TOPLAM",
+            vkn_val,
+            f"{len(grp)} farklı ürün kalemi",
+            "",
+            "",
+            "",
+            firm_inv_sum,
+            firm_qty_sum,
+            firm_amt_sum,
+        ]
+        for c_idx, v in enumerate(sub_vals, start=1):
+            cell = ws.cell(row=curr_row, column=c_idx, value=v)
+            cell.font = Font(name="Calibri", size=10, bold=True, color="065F46")
+            cell.fill = subtotal_fill
+            cell.border = grid_border
+            if c_idx == 7:
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif c_idx == 8:
+                cell.number_format = "#,##0.##"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif c_idx == 9:
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+        curr_row += 1
+
+    col_widths = {1: 34, 2: 16, 3: 36, 4: 15, 5: 16, 6: 16, 7: 14, 8: 20, 9: 20}
+    for col_idx, w in col_widths.items():
+        ws.column_dimensions[get_column_letter(col_idx)].width = w
+
+
+import openpyxl  # noqa: E402
+
+
 def build_excel_bytes(
     df_firma_urun: pd.DataFrame,
     df_firma: pd.DataFrame,
@@ -289,17 +576,51 @@ def build_excel_bytes(
 ) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df_firma_urun.to_excel(writer, sheet_name="Firma_Urun_Detay", index=False)
         df_firma.to_excel(writer, sheet_name="Firma_Kalem_Ozeti", index=False)
+        df_firma_urun.to_excel(writer, sheet_name="Firma_Urun_Detay", index=False)
         df_stok.to_excel(writer, sheet_name="Stok_Kalem_Ozeti", index=False)
         df_kalem.to_excel(writer, sheet_name="Satis_Kalemleri", index=False)
         df_fatura.to_excel(writer, sheet_name="Fatura_Ozeti", index=False)
+
+        wb = writer.book
+        build_dashboard_sheet(wb, df_fatura, df_firma, df_firma_urun)
+
+        style_data_sheet(
+            wb["Firma_Kalem_Ozeti"],
+            money_cols={"Toplam_Matrah", "Toplam_KDV", "Toplam_Tutar"},
+            qty_cols={"Toplam_Urun_Adedi"},
+            int_cols={"Fatura_Sayisi", "Toplam_Kalem_Satiri", "Farkli_Urun_Cesidi"},
+        )
+        style_data_sheet(
+            wb["Firma_Urun_Detay"],
+            money_cols={"Ort_Birim_Fiyat", "Toplam_Matrah", "Toplam_KDV", "Toplam_Tutar"},
+            qty_cols={"Toplam_Urun_Adedi"},
+            int_cols={"Fatura_Adedi", "Kalem_Satir_Sayisi"},
+        )
+        style_data_sheet(
+            wb["Stok_Kalem_Ozeti"],
+            money_cols={"Toplam_Matrah", "Toplam_KDV", "Toplam_Tutar", "Ort_Birim_Fiyat"},
+            qty_cols={"Toplam_Adet_Miktar"},
+            int_cols={"Fatura_Adedi", "Satir_Sayisi"},
+        )
+        style_data_sheet(
+            wb["Satis_Kalemleri"],
+            money_cols={"Birim_Fiyat", "Matrah", "KDV_Tutari", "Kalem_Toplam", "TL_Matrah"},
+            qty_cols={"Miktar"},
+            int_cols={"Kalem_Sira"},
+        )
+        style_data_sheet(
+            wb["Fatura_Ozeti"],
+            money_cols={"Kalem_Matrah_Toplami", "Fatura_Matrah", "Fatura_KDV", "Fatura_Genel_Toplam"},
+            int_cols={"Kalem_Sayisi"},
+        )
+
     buf.seek(0)
     return buf.getvalue()
 
 
-st.title("📄 Satış e-Fatura Kalem & Stok Ayrıştırıcı")
-st.caption("500+ satış faturası XML veya ZIP dosyasını yükleyerek firma bazlı ürün/adet dağılımı, stok/GTİP ve fatura kalem detaylarını analiz edin.")
+st.title("📊 Satış e-Fatura Kalem & Firma Dashboard")
+st.caption("500+ satış faturası XML veya ZIP dosyasını yükleyerek alıcı firma bazlı toplam satış, ürün kırılımı ve ayrı ayrı satılan adetleri analiz edin.")
 
 with st.sidebar:
     st.header("Ayarlar")
@@ -350,7 +671,6 @@ if uploaded_files:
         else:
             df_kalem["Mal_Hizmet_Grup"] = df_kalem["Mal_Hizmet_Adi"].fillna("")
 
-        # 1. Hangi firmaya hangi üründen kaç kalem ve kaç adet gitmiş (Firma + Ürün Detay)
         firma_urun_cols = [
             "Alici_VKN_TCKN",
             "Alici_Unvani",
@@ -380,7 +700,6 @@ if uploaded_files:
             )
         )
 
-        # 2. Firma Genel Özeti (Her firmaya toplam kaç fatura, kaç kalem satırı, kaç çeşit ürün ve toplam kaç adet gitmiş)
         firma_group_cols = ["Alici_VKN_TCKN", "Alici_Unvani"]
         if group_by_currency:
             firma_group_cols.append("Para_Birimi")
@@ -399,7 +718,6 @@ if uploaded_files:
             .sort_values(by=["Toplam_Tutar", "Toplam_Kalem_Satiri"], ascending=[False, False])
         )
 
-        # 3. Genel Stok / Kalem Özeti
         stok_group_cols = ["Mal_Hizmet_Grup", "Stok_Kodu", "GTIP_Kodu", "Birim_Kodu", "Birim"]
         if group_by_currency:
             stok_group_cols.append("Para_Birimi")
@@ -426,7 +744,7 @@ if uploaded_files:
 
         f1, f2 = st.columns(2)
         alici_secim = f1.multiselect(
-            "Alıcı Firma Filtrele",
+            "Alıcı Firma Filtrele (Örn. tek firma seçip ürün ve adetlerini gör)",
             options=sorted(df_kalem["Alici_Unvani"].dropna().unique().tolist()),
         )
         urun_arama = f2.text_input("Mal / Hizmet / Stok Kodu / GTİP Ara")
@@ -450,8 +768,9 @@ if uploaded_files:
         filtered_stok = apply_filters(df_stok, "Mal_Hizmet_Grup")
         filtered_kalem = apply_filters(df_kalem, "Mal_Hizmet_Adi")
 
-        tab1, tab2, tab3, tab4, tab5 = st.tabs([
-            "🏢 Firma & Ürün Detay (Kalem/Adet)",
+        tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+            "🎯 Firma Bazlı Ürün & Adet Kartı",
+            "🏢 Firma & Ürün Detay",
             "📊 Firma Genel Özeti",
             "📦 Stok / Kalem Özeti",
             "📋 Satış Kalemleri (Satır Bazlı)",
@@ -459,19 +778,41 @@ if uploaded_files:
         ])
 
         with tab1:
-            st.dataframe(filtered_firma_urun, use_container_width=True, hide_index=True)
+            st.subheader("Firma Seçimine Göre Toplam Satış ve Ürün Adet Kırılımı")
+            firma_listesi = sorted(df_firma_urun["Alici_Unvani"].dropna().unique().tolist())
+            default_firma = alici_secim[0] if alici_secim else (firma_listesi[0] if firma_listesi else None)
+            secili_tek_firma = st.selectbox("İncelemek İstediğiniz Alıcı Firmayı Seçin", options=firma_listesi, index=firma_listesi.index(default_firma) if default_firma in firma_listesi else 0)
+
+            if secili_tek_firma:
+                sub_f = df_firma[df_firma["Alici_Unvani"] == secili_tek_firma]
+                sub_u = df_firma_urun[df_firma_urun["Alici_Unvani"] == secili_tek_firma]
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Bu Firmaya Kesilen Fatura", f"{int(sub_f['Fatura_Sayisi'].sum()):,}")
+                m2.metric("Farklı Ürün Çeşidi", f"{len(sub_u):,}")
+                m3.metric("Satılan Toplam Adet/Miktar", f"{sub_u['Toplam_Urun_Adedi'].sum():,.2f}")
+                m4.metric("Bu Firmaya Toplam Tutar", f"{sub_u['Toplam_Tutar'].sum():,.2f}")
+
+                st.dataframe(
+                    sub_u[["Mal_Hizmet_Grup", "Stok_Kodu", "GTIP_Kodu", "Birim", "Fatura_Adedi", "Kalem_Satir_Sayisi", "Toplam_Urun_Adedi", "Ort_Birim_Fiyat", "Toplam_Tutar"]],
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
         with tab2:
-            st.dataframe(filtered_firma, use_container_width=True, hide_index=True)
+            st.dataframe(filtered_firma_urun, use_container_width=True, hide_index=True)
 
         with tab3:
-            st.dataframe(filtered_stok, use_container_width=True, hide_index=True)
+            st.dataframe(filtered_firma, use_container_width=True, hide_index=True)
 
         with tab4:
+            st.dataframe(filtered_stok, use_container_width=True, hide_index=True)
+
+        with tab5:
             display_cols = [c for c in filtered_kalem.columns if c not in {"Mal_Hizmet_Grup", "UUID"}]
             st.dataframe(filtered_kalem[display_cols], use_container_width=True, hide_index=True)
 
-        with tab5:
+        with tab6:
             st.dataframe(df_fatura, use_container_width=True, hide_index=True)
 
         excel_bytes = build_excel_bytes(
@@ -482,9 +823,9 @@ if uploaded_files:
             df_fatura,
         )
         st.download_button(
-            label="📥 Tüm Analizi Excel (.xlsx) Olarak İndir",
+            label="📥 Dashboard'lu Excel (.xlsx) Dosyasını İndir",
             data=excel_bytes,
-            file_name="satis_faturalari_firma_kalem_stok_analizi.xlsx",
+            file_name="satis_faturalari_firma_urun_dashboard.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     else:
