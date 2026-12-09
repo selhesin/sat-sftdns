@@ -281,23 +281,25 @@ def collect_xml_sources(uploaded_files) -> List[Tuple[str, bytes]]:
 
 
 def build_excel_bytes(
-    df_kalem: pd.DataFrame,
-    df_stok: pd.DataFrame,
+    df_firma_urun: pd.DataFrame,
     df_firma: pd.DataFrame,
+    df_stok: pd.DataFrame,
+    df_kalem: pd.DataFrame,
     df_fatura: pd.DataFrame,
 ) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df_kalem.to_excel(writer, sheet_name="Satis_Kalemleri", index=False)
-        df_stok.to_excel(writer, sheet_name="Stok_Kalem_Ozeti", index=False)
+        df_firma_urun.to_excel(writer, sheet_name="Firma_Urun_Detay", index=False)
         df_firma.to_excel(writer, sheet_name="Firma_Kalem_Ozeti", index=False)
+        df_stok.to_excel(writer, sheet_name="Stok_Kalem_Ozeti", index=False)
+        df_kalem.to_excel(writer, sheet_name="Satis_Kalemleri", index=False)
         df_fatura.to_excel(writer, sheet_name="Fatura_Ozeti", index=False)
     buf.seek(0)
     return buf.getvalue()
 
 
 st.title("📄 Satış e-Fatura Kalem & Stok Ayrıştırıcı")
-st.caption("500+ satış faturası XML veya ZIP dosyasını yükleyerek kalem/adet/birim, stok/GTİP ve alıcı detaylarını analiz edin.")
+st.caption("500+ satış faturası XML veya ZIP dosyasını yükleyerek firma bazlı ürün/adet dağılımı, stok/GTİP ve fatura kalem detaylarını analiz edin.")
 
 with st.sidebar:
     st.header("Ayarlar")
@@ -348,12 +350,62 @@ if uploaded_files:
         else:
             df_kalem["Mal_Hizmet_Grup"] = df_kalem["Mal_Hizmet_Adi"].fillna("")
 
-        group_cols = ["Mal_Hizmet_Grup", "Stok_Kodu", "GTIP_Kodu", "Birim_Kodu", "Birim"]
+        # 1. Hangi firmaya hangi üründen kaç kalem ve kaç adet gitmiş (Firma + Ürün Detay)
+        firma_urun_cols = [
+            "Alici_VKN_TCKN",
+            "Alici_Unvani",
+            "Mal_Hizmet_Grup",
+            "Stok_Kodu",
+            "GTIP_Kodu",
+            "Birim_Kodu",
+            "Birim",
+        ]
         if group_by_currency:
-            group_cols.append("Para_Birimi")
+            firma_urun_cols.append("Para_Birimi")
+
+        df_firma_urun = (
+            df_kalem.groupby(firma_urun_cols, dropna=False, as_index=False)
+            .agg(
+                Fatura_Adedi=("Fatura_No", "nunique"),
+                Kalem_Satir_Sayisi=("Kalem_Sira", "count"),
+                Toplam_Urun_Adedi=("Miktar", "sum"),
+                Ort_Birim_Fiyat=("Birim_Fiyat", "mean"),
+                Toplam_Matrah=("Matrah", "sum"),
+                Toplam_KDV=("KDV_Tutari", "sum"),
+                Toplam_Tutar=("Kalem_Toplam", "sum"),
+            )
+            .sort_values(
+                by=["Alici_Unvani", "Toplam_Urun_Adedi", "Toplam_Tutar"],
+                ascending=[True, False, False],
+            )
+        )
+
+        # 2. Firma Genel Özeti (Her firmaya toplam kaç fatura, kaç kalem satırı, kaç çeşit ürün ve toplam kaç adet gitmiş)
+        firma_group_cols = ["Alici_VKN_TCKN", "Alici_Unvani"]
+        if group_by_currency:
+            firma_group_cols.append("Para_Birimi")
+
+        df_firma = (
+            df_kalem.groupby(firma_group_cols, dropna=False, as_index=False)
+            .agg(
+                Fatura_Sayisi=("Fatura_No", "nunique"),
+                Toplam_Kalem_Satiri=("Kalem_Sira", "count"),
+                Farkli_Urun_Cesidi=("Mal_Hizmet_Grup", "nunique"),
+                Toplam_Urun_Adedi=("Miktar", "sum"),
+                Toplam_Matrah=("Matrah", "sum"),
+                Toplam_KDV=("KDV_Tutari", "sum"),
+                Toplam_Tutar=("Kalem_Toplam", "sum"),
+            )
+            .sort_values(by=["Toplam_Tutar", "Toplam_Kalem_Satiri"], ascending=[False, False])
+        )
+
+        # 3. Genel Stok / Kalem Özeti
+        stok_group_cols = ["Mal_Hizmet_Grup", "Stok_Kodu", "GTIP_Kodu", "Birim_Kodu", "Birim"]
+        if group_by_currency:
+            stok_group_cols.append("Para_Birimi")
 
         df_stok = (
-            df_kalem.groupby(group_cols, dropna=False, as_index=False)
+            df_kalem.groupby(stok_group_cols, dropna=False, as_index=False)
             .agg(
                 Toplam_Adet_Miktar=("Miktar", "sum"),
                 Fatura_Adedi=("Fatura_No", "nunique"),
@@ -366,25 +418,6 @@ if uploaded_files:
             .sort_values(by=["Toplam_Matrah", "Toplam_Adet_Miktar"], ascending=[False, False])
         )
 
-        # Gönderilen firmaların toplam kaç kalem ürün aldığı özeti
-        firma_group_cols = ["Alici_VKN_TCKN", "Alici_Unvani"]
-        if group_by_currency:
-            firma_group_cols.append("Para_Birimi")
-
-        df_firma = (
-            df_kalem.groupby(firma_group_cols, dropna=False, as_index=False)
-            .agg(
-                Fatura_Sayisi=("Fatura_No", "nunique"),
-                Toplam_Kalem_Satiri=("Kalem_Sira", "count"),
-                Farkli_Urun_Cesidi=("Mal_Hizmet_Grup", "nunique"),
-                Toplam_Urun_Adedi_Miktari=("Miktar", "sum"),
-                Toplam_Matrah=("Matrah", "sum"),
-                Toplam_KDV=("KDV_Tutari", "sum"),
-                Toplam_Tutar=("Kalem_Toplam", "sum"),
-            )
-            .sort_values(by=["Toplam_Tutar", "Toplam_Kalem_Satiri"], ascending=[False, False])
-        )
-
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Toplam Fatura", f"{len(df_fatura):,}")
         c2.metric("Toplam Kalem Satırı", f"{len(df_kalem):,}")
@@ -393,53 +426,65 @@ if uploaded_files:
 
         f1, f2 = st.columns(2)
         alici_secim = f1.multiselect(
-            "Alıcı Filtrele",
+            "Alıcı Firma Filtrele",
             options=sorted(df_kalem["Alici_Unvani"].dropna().unique().tolist()),
         )
         urun_arama = f2.text_input("Mal / Hizmet / Stok Kodu / GTİP Ara")
 
-        filtered_kalem = df_kalem.copy()
-        if alici_secim:
-            filtered_kalem = filtered_kalem[filtered_kalem["Alici_Unvani"].isin(alici_secim)]
-        if urun_arama.strip():
-            q = urun_arama.strip().lower()
-            mask = (
-                filtered_kalem["Mal_Hizmet_Adi"].str.lower().str.contains(q, na=False)
-                | filtered_kalem["Stok_Kodu"].str.lower().str.contains(q, na=False)
-                | filtered_kalem["GTIP_Kodu"].str.lower().str.contains(q, na=False)
-            )
-            filtered_kalem = filtered_kalem[mask]
+        def apply_filters(df: pd.DataFrame, prod_col: str) -> pd.DataFrame:
+            out = df.copy()
+            if alici_secim and "Alici_Unvani" in out.columns:
+                out = out[out["Alici_Unvani"].isin(alici_secim)]
+            if urun_arama.strip() and prod_col in out.columns:
+                q = urun_arama.strip().lower()
+                mask = out[prod_col].astype(str).str.lower().str.contains(q, na=False)
+                if "Stok_Kodu" in out.columns:
+                    mask = mask | out["Stok_Kodu"].astype(str).str.lower().str.contains(q, na=False)
+                if "GTIP_Kodu" in out.columns:
+                    mask = mask | out["GTIP_Kodu"].astype(str).str.lower().str.contains(q, na=False)
+                out = out[mask]
+            return out
 
-        tab1, tab2, tab3, tab4 = st.tabs([
+        filtered_firma_urun = apply_filters(df_firma_urun, "Mal_Hizmet_Grup")
+        filtered_firma = apply_filters(df_firma, "Alici_Unvani")
+        filtered_stok = apply_filters(df_stok, "Mal_Hizmet_Grup")
+        filtered_kalem = apply_filters(df_kalem, "Mal_Hizmet_Adi")
+
+        tab1, tab2, tab3, tab4, tab5 = st.tabs([
+            "🏢 Firma & Ürün Detay (Kalem/Adet)",
+            "📊 Firma Genel Özeti",
             "📦 Stok / Kalem Özeti",
-            "🏢 Firma / Alıcı Kalem Özeti",
-            "📋 Satış Kalemleri (Detay)",
+            "📋 Satış Kalemleri (Satır Bazlı)",
             "🧾 Fatura Özeti",
         ])
 
         with tab1:
-            st.dataframe(df_stok, use_container_width=True, hide_index=True)
+            st.dataframe(filtered_firma_urun, use_container_width=True, hide_index=True)
 
         with tab2:
-            st.dataframe(df_firma, use_container_width=True, hide_index=True)
+            st.dataframe(filtered_firma, use_container_width=True, hide_index=True)
 
         with tab3:
+            st.dataframe(filtered_stok, use_container_width=True, hide_index=True)
+
+        with tab4:
             display_cols = [c for c in filtered_kalem.columns if c not in {"Mal_Hizmet_Grup", "UUID"}]
             st.dataframe(filtered_kalem[display_cols], use_container_width=True, hide_index=True)
 
-        with tab4:
+        with tab5:
             st.dataframe(df_fatura, use_container_width=True, hide_index=True)
 
         excel_bytes = build_excel_bytes(
-            df_kalem.drop(columns=["Mal_Hizmet_Grup"], errors="ignore"),
-            df_stok,
+            df_firma_urun,
             df_firma,
+            df_stok,
+            df_kalem.drop(columns=["Mal_Hizmet_Grup"], errors="ignore"),
             df_fatura,
         )
         st.download_button(
             label="📥 Tüm Analizi Excel (.xlsx) Olarak İndir",
             data=excel_bytes,
-            file_name="satis_faturalari_kalem_stok_analizi.xlsx",
+            file_name="satis_faturalari_firma_kalem_stok_analizi.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     else:
